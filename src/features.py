@@ -16,6 +16,8 @@ FEATURE_COLUMNS = [
     "is_weekend",
 ]
 TARGET_COLUMN = "bike_bin"
+# Increase when the target classes change, so the API rejects older models.
+MODEL_FORMAT_VERSION = 2
 LOCAL_TIMEZONE = ZoneInfo("Europe/Paris")
 
 

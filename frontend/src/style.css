@@ -645,14 +645,12 @@ input {
   white-space: nowrap;
 }
 
-.availability-pill.level-empty,
-.availability-pill.level-critical {
+.availability-pill.level-low {
   background: #fff3e8;
   color: #a85b25;
 }
 
-.availability-pill.level-empty .pill-dot,
-.availability-pill.level-critical .pill-dot {
+.availability-pill.level-low .pill-dot {
   background: #d89048;
   box-shadow: 0 0 0 3px rgb(216 144 72 / 14%);
 }
@@ -868,4 +866,18 @@ input {
     animation-iteration-count: 1 !important;
     transition-duration: 0.01ms !important;
   }
+}
+
+.station-note {
+  margin: 14px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.station-note.is-warning {
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: #fff3e0;
+  color: #8a4b08;
+  font-weight: 600;
 }

@@ -181,19 +181,19 @@ function formatRange(range) {
 
 function renderResult(data) {
   const levelLabels = {
-    empty: "0 bikes",
-    critical: "1–2 bikes",
-    moderate: "3–5 bikes",
-    high: "6–15 bikes",
-    very_high: "16–19 bikes",
-    near_full: "20–25 bikes",
-    "26_plus": "26+ bikes",
+    low: "Empty or almost empty (0–2 bikes)",
+    medium: "3–10 bikes",
+    high: "11+ bikes",
   };
   const requestedTime = new Date(data.requested_at).toLocaleString(undefined, {
     dateStyle: "medium",
     timeStyle: "short",
   });
   const confidence = Math.round(data.class_probability * 100);
+  const lowBikesPercent = Math.round(data.low_bikes_share * 100);
+  const isOftenLow = data.low_bikes_share >= 0.2;
+  const nearlyFullPercent = Math.round(data.nearly_full_share * 100);
+  const isOftenNearlyFull = data.nearly_full_share >= 0.1;
 
   result.innerHTML = `
     <div class="result-topline">
@@ -224,12 +224,19 @@ function renderResult(data) {
         <p class="stat-label">Free slots</p>
         <p class="stat-value">${escapeHtml(formatRange(data.free_slots))}</p>
         <p class="stat-unit">estimated spaces</p>
+        <p class="stat-unit">usually ${escapeHtml(formatRange(data.usual_free_slots))} at this station</p>
       </article>
     </div>
     <div class="result-foot">
       <span>Model confidence for this category</span>
       <strong>${confidence}%</strong>
     </div>
+    <p class="station-note${isOftenLow ? " is-warning" : ""}">
+      ${isOftenLow ? '<span aria-hidden="true">⚠</span> ' : ""}This station had 0–2 bikes in ${lowBikesPercent}% of past readings (all hours combined).
+    </p>
+    <p class="station-note${isOftenNearlyFull ? " is-warning" : ""}">
+      ${isOftenNearlyFull ? '<span aria-hidden="true">⚠</span> Often nearly full: this' : "This"} station had 4 or fewer free docks in ${nearlyFullPercent}% of past readings (all hours combined).
+    </p>
     <p class="estimate-note">This is a category-based estimate, not a live station count.</p>
   `;
   result.hidden = false;
