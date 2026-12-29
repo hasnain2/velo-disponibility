@@ -17,6 +17,7 @@ from starlette.staticfiles import StaticFiles
 from src.features import (
     FEATURE_COLUMNS,
     LOCAL_TIMEZONE,
+    MODEL_FORMAT_VERSION,
     TARGET_COLUMN,
     build_feature_row,
 )
@@ -29,14 +30,12 @@ FRONTEND_DIST_PATH = ROOT_DIR / "frontend" / "dist"
 APP_TITLE = "Velo availability API"
 
 AVAILABILITY_BANDS: dict[int, tuple[str, int, int | None]] = {
-    0: ("empty", 0, 0),
-    1: ("critical", 1, 2),
-    2: ("moderate", 3, 5),
-    3: ("high", 6, 15),
-    4: ("very_high", 16, 19),
-    5: ("near_full", 20, 25),
-    6: ("26_plus", 26, None),
+    0: ("low", 0, 2),
+    1: ("medium", 3, 10),
+    2: ("high", 11, None),
 }
+LOW_BIKES_MAX = 2
+NEARLY_FULL_MAX_FREE_SLOTS = 4
 
 app = FastAPI(title=APP_TITLE, version="1.0.0")
 app.add_middleware(
@@ -44,6 +43,9 @@ app.add_middleware(
     allow_origins=[
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        # Vite uses the next port when 5173 is already taken.
+        "http://localhost:5174",
+        "http://127.0.0.1:5174",
     ],
     allow_methods=["GET", "POST"],
     allow_headers=["Content-Type"],
@@ -90,18 +92,23 @@ class PredictionResponse(BaseModel):
     requested_at: datetime
     prediction_type: Literal["availability_band"]
     predicted_bike_bin: int
-    availability_level: Literal[
-        "empty",
-        "critical",
-        "moderate",
-        "high",
-        "very_high",
-        "near_full",
-        "26_plus",
-    ]
+    availability_level: Literal["low", "medium", "high"]
     bikes: CountRange
     free_slots: CountRange
     class_probability: float = Field(ge=0, le=1)
+    low_bikes_share: float = Field(
+        ge=0,
+        le=1,
+        description="Share of this station's past readings with 0 to 2 bikes",
+    )
+    nearly_full_share: float = Field(
+        ge=0,
+        le=1,
+        description="Share of this station's past readings with 0 to 4 free docks",
+    )
+    usual_free_slots: CountRange = Field(
+        description="Free docks in the middle 80% of this station's past readings",
+    )
 
 
 class StationResponse(BaseModel):
@@ -113,15 +120,7 @@ class StationResponse(BaseModel):
 class HourlyForecast(BaseModel):
     hour: int = Field(ge=0, le=23)
     predicted_bike_bin: int
-    availability_level: Literal[
-        "empty",
-        "critical",
-        "moderate",
-        "high",
-        "very_high",
-        "near_full",
-        "26_plus",
-    ]
+    availability_level: Literal["low", "medium", "high"]
     bikes: CountRange
     free_slots: CountRange
     class_probability: float = Field(ge=0, le=1)
@@ -173,12 +172,15 @@ def load_predictor() -> tuple[RandomForestClassifier, dict[int, dict[str, object
     artifact = joblib.load(MODEL_PATH)
     if (
         not isinstance(artifact, dict)
-        or artifact.get("format_version") != 1
+        or artifact.get("format_version") != MODEL_FORMAT_VERSION
         or artifact.get("feature_columns") != FEATURE_COLUMNS
         or artifact.get("target_column") != TARGET_COLUMN
         or "model" not in artifact
     ):
-        raise RuntimeError(f"Unsupported or invalid model artifact: {MODEL_PATH}")
+        raise RuntimeError(
+            f"Unsupported or invalid model artifact: {MODEL_PATH}. "
+            "Run `python -m src.train` to rebuild it."
+        )
 
     stations = pd.read_parquet(STATION_DATA_PATH)
     required_station_columns = {
@@ -188,6 +190,9 @@ def load_predictor() -> tuple[RandomForestClassifier, dict[int, dict[str, object
         "lon",
         "slots_total",
         "lastupdate",
+        "bikes",
+        "slots_free",
+        TARGET_COLUMN,
     }
     missing_columns = sorted(required_station_columns - set(stations.columns))
     if missing_columns:
@@ -200,12 +205,37 @@ def load_predictor() -> tuple[RandomForestClassifier, dict[int, dict[str, object
         .drop_duplicates("idstation", keep="last")
         .set_index("idstation")
     )
+    low_bikes_share = (
+        (stations["bikes"] <= LOW_BIKES_MAX).groupby(stations["idstation"]).mean()
+    )
+    nearly_full_share = (
+        (stations["slots_free"] <= NEARLY_FULL_MAX_FREE_SLOTS)
+        .groupby(stations["idstation"])
+        .mean()
+    )
+    free_slots_by_station = stations.groupby("idstation")["slots_free"]
+    usual_free_slots_min = free_slots_by_station.quantile(0.1).round()
+    usual_free_slots_max = free_slots_by_station.quantile(0.9).round()
+    mean_bikes_by_class: dict[int, dict[int, float]] = {}
+    for (station_id, bike_bin), mean_bikes in (
+        stations.groupby(["idstation", TARGET_COLUMN])["bikes"].mean().items()
+    ):
+        mean_bikes_by_class.setdefault(int(station_id), {})[int(bike_bin)] = float(
+            mean_bikes
+        )
     station_lookup = {
         int(station_id): {
             "name": str(row["nom"]),
             "lat": float(row["lat"]),
             "lon": float(row["lon"]),
             "slots_total": int(row["slots_total"]),
+            "low_bikes_share": float(low_bikes_share[station_id]),
+            "nearly_full_share": float(nearly_full_share[station_id]),
+            "usual_free_slots": (
+                int(usual_free_slots_min[station_id]),
+                int(usual_free_slots_max[station_id]),
+            ),
+            "mean_bikes_by_class": mean_bikes_by_class[int(station_id)],
         }
         for station_id, row in latest_stations.iterrows()
     }
@@ -260,6 +290,7 @@ def predict_availability(request: PredictionRequest) -> PredictionResponse:
         raise RuntimeError(f"Model returned unknown bike_bin class: {predicted_bin}") from error
 
     capacity = int(station["slots_total"])
+    usual_free_minimum, usual_free_maximum = station["usual_free_slots"]
     bike_minimum = min(bike_minimum, capacity)
     bike_maximum = capacity if bike_maximum is None else min(bike_maximum, capacity)
     probabilities = model.predict_proba(features)[0]
@@ -282,6 +313,12 @@ def predict_availability(request: PredictionRequest) -> PredictionResponse:
             max=capacity - bike_minimum,
         ),
         class_probability=probability_by_class[predicted_bin],
+        low_bikes_share=float(station["low_bikes_share"]),
+        nearly_full_share=float(station["nearly_full_share"]),
+        usual_free_slots=CountRange(
+            min=min(usual_free_minimum, capacity),
+            max=min(usual_free_maximum, capacity),
+        ),
     )
 
 
@@ -397,6 +434,9 @@ def predict_week(request: WeekForecastRequest) -> WeekForecastResponse:
     )
     probabilities = model.predict_proba(features)
     capacity = int(station["slots_total"])
+    # Use the station's own average within each class. The midpoint is only a
+    # fallback: for the open-ended class it would overestimate large stations.
+    mean_bikes_by_class = station["mean_bikes_by_class"]
     expected_bikes_by_class = []
     for class_label in model.classes_:
         try:
@@ -407,7 +447,10 @@ def predict_week(request: WeekForecastRequest) -> WeekForecastResponse:
             ) from error
         bike_minimum = min(bike_minimum, capacity)
         bike_maximum = capacity if bike_maximum is None else min(bike_maximum, capacity)
-        expected_bikes_by_class.append((bike_minimum + bike_maximum) / 2)
+        midpoint = (bike_minimum + bike_maximum) / 2
+        expected_bikes_by_class.append(
+            min(mean_bikes_by_class.get(int(class_label), midpoint), capacity)
+        )
 
     expected_bikes_by_hour = [
         sum(

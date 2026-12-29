@@ -20,7 +20,7 @@ from api.main import (
 
 
 class FixedClassifier:
-    def __init__(self, predicted_class: int = 2) -> None:
+    def __init__(self, predicted_class: int = 1) -> None:
         self.classes_ = [predicted_class]
         self.predicted_class = predicted_class
         self.features: pd.DataFrame | None = None
@@ -36,10 +36,10 @@ class FixedClassifier:
 
         probabilities = []
         for day_of_week in features["day_of_week"]:
-            class_three_probability = (int(day_of_week) + 1) / 7
+            medium_probability = (int(day_of_week) + 1) / 7
             row = [0.0] * len(self.classes_)
-            row[3] = class_three_probability
-            row[4] = 1 - class_three_probability
+            row[1] = medium_probability
+            row[2] = 1 - medium_probability
             probabilities.append(row)
         return probabilities
 
@@ -53,6 +53,10 @@ class PredictionEndpointTests(unittest.TestCase):
                 "lat": 48.114219,
                 "lon": -1.680534,
                 "slots_total": 24,
+                "low_bikes_share": 0.25,
+                "nearly_full_share": 0.15,
+                "usual_free_slots": (8, 30),
+                "mean_bikes_by_class": {1: 6.0, 2: 13.0},
             }
         }
         self.predictor_patch = patch(
@@ -72,11 +76,15 @@ class PredictionEndpointTests(unittest.TestCase):
 
         self.assertEqual(response.station_name, "Sainte-Anne")
         self.assertEqual(response.total_slots, 24)
-        self.assertEqual(response.predicted_bike_bin, 2)
-        self.assertEqual(response.availability_level, "moderate")
-        self.assertEqual(response.bikes.model_dump(), {"min": 3, "max": 5})
-        self.assertEqual(response.free_slots.model_dump(), {"min": 19, "max": 21})
+        self.assertEqual(response.predicted_bike_bin, 1)
+        self.assertEqual(response.availability_level, "medium")
+        self.assertEqual(response.bikes.model_dump(), {"min": 3, "max": 10})
+        self.assertEqual(response.free_slots.model_dump(), {"min": 14, "max": 21})
         self.assertEqual(response.class_probability, 1.0)
+        self.assertEqual(response.low_bikes_share, 0.25)
+        self.assertEqual(response.nearly_full_share, 0.15)
+        # The usual range cannot exceed the station's current capacity.
+        self.assertEqual(response.usual_free_slots.model_dump(), {"min": 8, "max": 24})
         self.assertIsNotNone(self.model.features)
         assert self.model.features is not None
         self.assertEqual(self.model.features.iloc[0]["hour"], 15)
@@ -85,13 +93,9 @@ class PredictionEndpointTests(unittest.TestCase):
 
     def test_prediction_bins_return_bike_and_free_slot_ranges(self) -> None:
         expected_ranges = {
-            0: ("empty", {"min": 0, "max": 0}, {"min": 24, "max": 24}),
-            1: ("critical", {"min": 1, "max": 2}, {"min": 22, "max": 23}),
-            2: ("moderate", {"min": 3, "max": 5}, {"min": 19, "max": 21}),
-            3: ("high", {"min": 6, "max": 15}, {"min": 9, "max": 18}),
-            4: ("very_high", {"min": 16, "max": 19}, {"min": 5, "max": 8}),
-            5: ("near_full", {"min": 20, "max": 24}, {"min": 0, "max": 4}),
-            6: ("26_plus", {"min": 24, "max": 24}, {"min": 0, "max": 0}),
+            0: ("low", {"min": 0, "max": 2}, {"min": 22, "max": 24}),
+            1: ("medium", {"min": 3, "max": 10}, {"min": 14, "max": 21}),
+            2: ("high", {"min": 11, "max": 24}, {"min": 0, "max": 13}),
         }
         request = PredictionRequest(
             station_id=5505,
@@ -127,11 +131,11 @@ class PredictionEndpointTests(unittest.TestCase):
             list(range(24)),
         )
         for prediction in response.hourly_predictions:
-            self.assertEqual(prediction.bikes.model_dump(), {"min": 3, "max": 5})
-            self.assertEqual(prediction.free_slots.model_dump(), {"min": 19, "max": 21})
+            self.assertEqual(prediction.bikes.model_dump(), {"min": 3, "max": 10})
+            self.assertEqual(prediction.free_slots.model_dump(), {"min": 14, "max": 21})
 
     def test_week_forecast_returns_average_availability_for_each_weekday(self) -> None:
-        self.model.classes_ = list(range(7))
+        self.model.classes_ = [0, 1, 2]
         response = predict_week(WeekForecastRequest(station_id=5505))
 
         self.assertEqual(response.station_name, "Sainte-Anne")
@@ -154,8 +158,15 @@ class PredictionEndpointTests(unittest.TestCase):
                 "Sunday",
             ],
         )
-        self.assertAlmostEqual(response.weekly_predictions[0].average_bikes, 16.5)
-        self.assertAlmostEqual(response.weekly_predictions[-1].average_bikes, 10.5)
+        self.assertAlmostEqual(response.weekly_predictions[0].average_bikes, 12.0)
+        self.assertAlmostEqual(response.weekly_predictions[-1].average_bikes, 6.0)
+
+    def test_week_forecast_uses_class_midpoint_without_station_history(self) -> None:
+        self.stations[5505]["mean_bikes_by_class"] = {}
+        self.model.classes_ = [2]
+        response = predict_week(WeekForecastRequest(station_id=5505))
+
+        self.assertAlmostEqual(response.weekly_predictions[0].average_bikes, 17.5)
 
     def test_unknown_station_returns_404(self) -> None:
         request = PredictionRequest(

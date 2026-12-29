@@ -7,7 +7,7 @@ import joblib
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
 
-from src.features import FEATURE_COLUMNS, TARGET_COLUMN
+from src.features import FEATURE_COLUMNS, MODEL_FORMAT_VERSION, TARGET_COLUMN
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -35,7 +35,7 @@ def train_model(train_data: pd.DataFrame, model_path: Path) -> None:
     """Fit the random forest and save it for the prediction API."""
     model = RandomForestClassifier(
         n_estimators=300,
-        class_weight="balanced_subsample",
+        min_samples_leaf=50,
         random_state=42,
         n_jobs=-1,
     )
@@ -44,7 +44,7 @@ def train_model(train_data: pd.DataFrame, model_path: Path) -> None:
     model_path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(
         {
-            "format_version": 1,
+            "format_version": MODEL_FORMAT_VERSION,
             "model": model,
             "feature_columns": FEATURE_COLUMNS,
             "target_column": TARGET_COLUMN,
